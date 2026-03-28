@@ -1,0 +1,453 @@
+---
+title: "Untitled"
+output: html_document
+date: "2026-03-25"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+```{r}
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(googlesheets4)
+
+# ==========================================
+# USER SETTINGS
+# ==========================================
+start_2025 <- "2025-03-27"
+end_2025   <- "2025-09-30"
+
+start_2026 <- "2026-03-25"
+end_2026   <- as.character(Sys.Date())
+
+sheet_id <- "1nZBx2aVtqlXbk2ny1OGcVVAPcQHesh38j4e0tDNAKvk"
+tab_name <- "team_stats"
+
+# local cache file
+cache_file <- "mlb_team_game_summary_cache.rds"
+
+# set TRUE if you want only final games
+final_games_only <- TRUE
+
+# Google Sheets auth, uncomment first time if needed
+# gs4_auth()
+
+# ==========================================
+# HELPERS
+# ==========================================
+safe_get <- function(x, path, default = NULL) {
+  out <- x
+  for (p in path) {
+    if (is.null(out) || is.null(out[[p]])) return(default)
+    out <- out[[p]]
+  }
+  out
+}
+
+safe_chr <- function(x, default = NA_character_) {
+  if (is.null(x) || length(x) == 0) return(default)
+  as.character(x[[1]])
+}
+
+get_json <- function(url) {
+  resp <- RETRY(
+    verb = "GET",
+    url = url,
+    times = 5,
+    pause_base = 1,
+    pause_cap = 8
+  )
+  stop_for_status(resp)
+  txt <- content(resp, as = "text", encoding = "UTF-8")
+  fromJSON(txt, simplifyVector = FALSE)
+}
+
+empty_cache <- function() {
+  tibble(
+    game_pk = character(),
+    game_date = as.Date(character()),
+    team = character(),
+    pitcher_hand = character(),
+    pa = integer(),
+    strikeouts = integer(),
+    hits = integer(),
+    outs = integer(),
+    home_runs = integer()
+  )
+}
+
+# ==========================================
+# GET GAME PKS FOR DATE RANGE
+# ==========================================
+get_game_pks <- function(start_date, end_date, final_only = TRUE) {
+  url <- paste0(
+    "https://statsapi.mlb.com/api/v1/schedule?",
+    "sportId=1",
+    "&startDate=", start_date,
+    "&endDate=", end_date
+  )
+
+  dat <- get_json(url)
+  dates <- dat$dates
+
+  if (is.null(dates) || length(dates) == 0) {
+    return(tibble(
+      game_pk = character(),
+      game_date = as.Date(character())
+    ))
+  }
+
+  rows <- list()
+  idx <- 0L
+
+  for (d in dates) {
+    games <- d$games
+    if (is.null(games) || length(games) == 0) next
+
+    for (g in games) {
+      game_type <- safe_chr(g$gameType)
+      status_code <- safe_chr(safe_get(g, c("status", "codedGameState")))
+      game_pk <- safe_chr(g$gamePk)
+      game_date <- as.Date(safe_chr(d$date))
+
+      # MLB regular season + common postseason types
+      valid_type <- game_type %in% c("R", "F", "D", "L", "W")
+      valid_status <- if (final_only) {
+        status_code == "F"
+      } else {
+        status_code %in% c("F", "I", "M", "N", "O", "P", "S")
+      }
+
+      if (valid_type && valid_status && !is.na(game_pk)) {
+        idx <- idx + 1L
+        rows[[idx]] <- tibble(
+          game_pk = as.character(game_pk),
+          game_date = game_date
+        )
+      }
+    }
+  }
+
+  if (idx == 0L) {
+    return(tibble(
+      game_pk = character(),
+      game_date = as.Date(character())
+    ))
+  }
+
+  bind_rows(rows[seq_len(idx)]) %>%
+    distinct(game_pk, .keep_all = TRUE)
+}
+
+# ==========================================
+# PARSE ONE GAME INTO TEAM x PITCHER_HAND SUMMARY
+# ==========================================
+parse_game_feed_summary <- function(game_pk) {
+  url <- paste0("https://statsapi.mlb.com/api/v1.1/game/", game_pk, "/feed/live")
+  dat <- tryCatch(get_json(url), error = function(e) NULL)
+
+  if (is.null(dat)) return(empty_cache())
+
+  all_plays <- safe_get(dat, c("liveData", "plays", "allPlays"))
+  if (is.null(all_plays) || length(all_plays) == 0) return(empty_cache())
+
+  game_date <- as.Date(safe_chr(safe_get(dat, c("gameData", "datetime", "originalDate"))))
+  home_team <- safe_chr(safe_get(dat, c("gameData", "teams", "home", "abbreviation")))
+  away_team <- safe_chr(safe_get(dat, c("gameData", "teams", "away", "abbreviation")))
+
+  pa_events <- c(
+    "single", "double", "triple", "home_run",
+    "strikeout", "strikeout_double_play",
+    "field_out", "force_out", "grounded_into_double_play",
+    "fielders_choice_out", "double_play", "triple_play",
+    "sac_fly", "sac_bunt", "sac_fly_double_play",
+    "field_error", "walk", "intent_walk", "hit_by_pitch",
+    "fielders_choice", "other_out"
+  )
+
+  out_events <- c(
+    "strikeout", "strikeout_double_play",
+    "field_out", "force_out", "grounded_into_double_play",
+    "fielders_choice_out", "double_play", "triple_play",
+    "sac_fly", "sac_bunt", "sac_fly_double_play",
+    "other_out"
+  )
+
+  hit_events <- c("single", "double", "triple", "home_run")
+  strikeout_events <- c("strikeout", "strikeout_double_play")
+
+  rows <- vector("list", length(all_plays))
+  idx <- 0L
+
+  for (play in all_plays) {
+    about <- play$about
+    matchup <- play$matchup
+    result <- play$result
+
+    if (is.null(about) || is.null(matchup) || is.null(result)) next
+
+    half_inning <- tolower(safe_chr(about$halfInning))
+    batting_team <- dplyr::case_when(
+      half_inning == "top" ~ away_team,
+      half_inning == "bottom" ~ home_team,
+      TRUE ~ NA_character_
+    )
+
+    pitcher_hand <- safe_chr(safe_get(matchup, c("pitchHand", "code")))
+    event_type <- safe_chr(result$eventType)
+
+    if (is.na(batting_team) || is.na(pitcher_hand) || is.na(event_type)) next
+    if (!event_type %in% pa_events) next
+    if (!pitcher_hand %in% c("L", "R")) next
+
+    idx <- idx + 1L
+    rows[[idx]] <- tibble(
+      game_pk = as.character(game_pk),
+      game_date = game_date,
+      team = batting_team,
+      pitcher_hand = pitcher_hand,
+      pa = 1L,
+      strikeouts = as.integer(event_type %in% strikeout_events),
+      hits = as.integer(event_type %in% hit_events),
+      outs = as.integer(event_type %in% out_events),
+      home_runs = as.integer(event_type == "home_run")
+    )
+  }
+
+  if (idx == 0L) return(empty_cache())
+
+  bind_rows(rows[seq_len(idx)]) %>%
+    group_by(game_pk, game_date, team, pitcher_hand) %>%
+    summarise(
+      pa = sum(pa, na.rm = TRUE),
+      strikeouts = sum(strikeouts, na.rm = TRUE),
+      hits = sum(hits, na.rm = TRUE),
+      outs = sum(outs, na.rm = TRUE),
+      home_runs = sum(home_runs, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+# ==========================================
+# LOAD / SAVE CACHE
+# ==========================================
+load_cache <- function(cache_file) {
+  if (!file.exists(cache_file)) {
+    return(empty_cache())
+  }
+
+  out <- readRDS(cache_file)
+
+  required_cols <- c(
+    "game_pk", "game_date", "team", "pitcher_hand",
+    "pa", "strikeouts", "hits", "outs", "home_runs"
+  )
+
+  if (!all(required_cols %in% names(out))) {
+    warning("Cache file exists but does not match expected structure. Rebuilding cache.")
+    return(empty_cache())
+  }
+
+  out %>%
+    mutate(
+      game_pk = as.character(game_pk),
+      game_date = as.Date(game_date),
+      team = as.character(team),
+      pitcher_hand = as.character(pitcher_hand)
+    )
+}
+
+save_cache <- function(df, cache_file) {
+  saveRDS(df, cache_file)
+}
+
+# ==========================================
+# UPDATE CACHE WITH ONLY MISSING GAMES
+# ==========================================
+update_cache <- function(start_date, end_date, cache_file, final_only = TRUE) {
+  existing_cache <- load_cache(cache_file)
+
+  schedule_games <- get_game_pks(
+    start_date = start_date,
+    end_date = end_date,
+    final_only = final_only
+  )
+
+  if (nrow(schedule_games) == 0) {
+    message("No schedule games found in requested window.")
+    return(existing_cache)
+  }
+
+  cached_game_pks <- unique(existing_cache$game_pk)
+
+  missing_games <- schedule_games %>%
+    filter(!game_pk %in% cached_game_pks)
+
+  message("Schedule games found: ", nrow(schedule_games))
+  message("Games already cached: ", length(intersect(schedule_games$game_pk, cached_game_pks)))
+  message("Missing games to fetch: ", nrow(missing_games))
+
+  if (nrow(missing_games) == 0) {
+    return(existing_cache)
+  }
+
+  new_rows <- map(missing_games$game_pk, parse_game_feed_summary) %>%
+    bind_rows()
+
+  if (nrow(new_rows) == 0) {
+    message("No new rows parsed from missing games.")
+    return(existing_cache)
+  }
+
+  updated_cache <- bind_rows(existing_cache, new_rows) %>%
+    distinct(game_pk, team, pitcher_hand, .keep_all = TRUE) %>%
+    arrange(game_date, game_pk, team, pitcher_hand)
+
+  save_cache(updated_cache, cache_file)
+  updated_cache
+}
+
+# ==========================================
+# BUILD EMPTY OUTPUT TABLE
+# ==========================================
+empty_team_table <- function(suffix = "") {
+  tibble(
+    team = character(),
+    !!paste0("average_strikeout_rate", suffix) := numeric(),
+    !!paste0("average_strikeout_rate_vs_left_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_strikeout_rate_vs_right_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_hit_rate", suffix) := numeric(),
+    !!paste0("average_hit_rate_vs_left_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_hit_rate_vs_right_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_out_rate", suffix) := numeric(),
+    !!paste0("average_out_rate_vs_left_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_out_rate_vs_right_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_home_run_rate", suffix) := numeric(),
+    !!paste0("average_home_run_rate_vs_left_hand_pitchers", suffix) := numeric(),
+    !!paste0("average_home_run_rate_vs_right_hand_pitchers", suffix) := numeric()
+  )
+}
+
+# ==========================================
+# BUILD TEAM RATE TABLE FROM CACHED GAME SUMMARIES
+# ==========================================
+build_team_table <- function(df, suffix = "") {
+  if (nrow(df) == 0) {
+    return(empty_team_table(suffix))
+  }
+
+  overall <- df %>%
+    group_by(team) %>%
+    summarise(
+      pa = sum(pa, na.rm = TRUE),
+      strikeouts = sum(strikeouts, na.rm = TRUE),
+      hits = sum(hits, na.rm = TRUE),
+      outs = sum(outs, na.rm = TRUE),
+      home_runs = sum(home_runs, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    transmute(
+      team,
+      !!paste0("average_strikeout_rate", suffix) := if_else(pa > 0, strikeouts / pa, NA_real_),
+      !!paste0("average_hit_rate", suffix) := if_else(pa > 0, hits / pa, NA_real_),
+      !!paste0("average_out_rate", suffix) := if_else(pa > 0, outs / pa, NA_real_),
+      !!paste0("average_home_run_rate", suffix) := if_else(pa > 0, home_runs / pa, NA_real_)
+    )
+
+  vs_left <- df %>%
+    filter(pitcher_hand == "L") %>%
+    group_by(team) %>%
+    summarise(
+      pa = sum(pa, na.rm = TRUE),
+      strikeouts = sum(strikeouts, na.rm = TRUE),
+      hits = sum(hits, na.rm = TRUE),
+      outs = sum(outs, na.rm = TRUE),
+      home_runs = sum(home_runs, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    transmute(
+      team,
+      !!paste0("average_strikeout_rate_vs_left_hand_pitchers", suffix) := if_else(pa > 0, strikeouts / pa, NA_real_),
+      !!paste0("average_hit_rate_vs_left_hand_pitchers", suffix) := if_else(pa > 0, hits / pa, NA_real_),
+      !!paste0("average_out_rate_vs_left_hand_pitchers", suffix) := if_else(pa > 0, outs / pa, NA_real_),
+      !!paste0("average_home_run_rate_vs_left_hand_pitchers", suffix) := if_else(pa > 0, home_runs / pa, NA_real_)
+    )
+
+  vs_right <- df %>%
+    filter(pitcher_hand == "R") %>%
+    group_by(team) %>%
+    summarise(
+      pa = sum(pa, na.rm = TRUE),
+      strikeouts = sum(strikeouts, na.rm = TRUE),
+      hits = sum(hits, na.rm = TRUE),
+      outs = sum(outs, na.rm = TRUE),
+      home_runs = sum(home_runs, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    transmute(
+      team,
+      !!paste0("average_strikeout_rate_vs_right_hand_pitchers", suffix) := if_else(pa > 0, strikeouts / pa, NA_real_),
+      !!paste0("average_hit_rate_vs_right_hand_pitchers", suffix) := if_else(pa > 0, hits / pa, NA_real_),
+      !!paste0("average_out_rate_vs_right_hand_pitchers", suffix) := if_else(pa > 0, outs / pa, NA_real_),
+      !!paste0("average_home_run_rate_vs_right_hand_pitchers", suffix) := if_else(pa > 0, home_runs / pa, NA_real_)
+    )
+
+  overall %>%
+    full_join(vs_left, by = "team") %>%
+    full_join(vs_right, by = "team")
+}
+
+# ==========================================
+# MAIN
+# ==========================================
+combined_start <- min(as.Date(start_2025), as.Date(start_2026))
+combined_end   <- max(as.Date(end_2025), as.Date(end_2026))
+
+cache_df <- update_cache(
+  start_date = as.character(combined_start),
+  end_date = as.character(combined_end),
+  cache_file = cache_file,
+  final_only = final_games_only
+)
+
+# Keep only rows in the requested windows
+cache_2025 <- cache_df %>%
+  filter(game_date >= as.Date(start_2025),
+         game_date <= as.Date(end_2025))
+
+cache_2026 <- cache_df %>%
+  filter(game_date >= as.Date(start_2026),
+         game_date <= as.Date(end_2026))
+
+cache_combined <- bind_rows(cache_2025, cache_2026) %>%
+  distinct(game_pk, team, pitcher_hand, .keep_all = TRUE)
+
+team_combined <- build_team_table(cache_combined, "")
+team_2025 <- build_team_table(cache_2025, "_2025")
+team_2026 <- build_team_table(cache_2026, "_2026")
+
+final_output <- team_combined %>%
+  full_join(team_2025, by = "team") %>%
+  full_join(team_2026, by = "team") %>%
+  arrange(team) %>%
+  mutate(across(-team, ~ round(.x, 4)))
+
+print(final_output)
+
+sheet_write(
+  data = final_output,
+  ss = sheet_id,
+  sheet = tab_name
+)
+
+cat("Done. Summary written to Google Sheet.\n")
+cat("Cache file:", normalizePath(cache_file, winslash = "/", mustWork = FALSE), "\n")
+```
+

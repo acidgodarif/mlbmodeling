@@ -1,0 +1,194 @@
+---
+title: "pitcher_results_by_game"
+output: html_document
+---
+
+```{r}
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(googlesheets4)
+library(lubridate)
+
+# -------------------
+# HELPER
+# -------------------
+`%||%` <- function(a, b) if (!is.null(a)) a else b
+
+
+sheet_id <- "18-OxxisF8lEhvJb_czz8mo5QS2riglTw6r5pZ1J7SsI"
+tab_name <- "Pitcher Results By Game"
+
+per_sheet_id <- "1nZBx2aVtqlXbk2ny1OGcVVAPcQHesh38j4e0tDNAKvk"
+per_tab_name <- "Pitcher_Results"
+
+# -------------------
+# LOAD EXISTING DATA
+# -------------------
+existing <- tryCatch(
+  read_sheet(ss = sheet_id, sheet = tab_name),
+  error = function(e) data.frame()
+)
+
+if (nrow(existing) == 0) {
+  existing <- data.frame(
+    date = character(),
+    game_id = character(),
+    game_status = character(),
+    pitcher = character(),
+    team = character(),
+    opponent = character(),
+    ip = character(),
+    h = numeric(),
+    er = numeric(),
+    bb = numeric(),
+    k = numeric(),
+    hr = numeric(),
+    pitches = numeric(),
+    strikes = numeric(),
+    stringsAsFactors = FALSE
+  )
+}
+
+# -------------------
+# DATE RANGE
+# -------------------
+end_date <- Sys.Date()
+start_date <- end_date - 2
+
+schedule_url <- paste0(
+  "https://statsapi.mlb.com/api/v1/schedule?sportId=1",
+  "&startDate=", start_date,
+  "&endDate=", end_date
+)
+
+schedule <- fromJSON(
+  content(GET(schedule_url), "text", encoding = "UTF-8"),
+  simplifyVector = FALSE
+)
+
+rows <- list()
+
+# -------------------
+# LOOP THROUGH GAMES
+# -------------------
+if (!is.null(schedule$dates) && length(schedule$dates) > 0) {
+  for (d in schedule$dates) {
+    if (is.null(d$games) || length(d$games) == 0) next
+
+    for (g in d$games) {
+      game_id <- as.character(g$gamePk)
+      game_date_utc <- g$gameDate %||% NA_character_
+      
+      
+
+      local_time <- if (!is.na(game_date_utc)) {
+        with_tz(ymd_hms(game_date_utc, tz = "UTC"), "America/New_York")
+      } else {
+        NA
+      }
+
+      game_status <- g$status$detailedState %||%
+        g$status$abstractGameState %||%
+        NA_character_
+
+      box_url <- paste0(
+        "https://statsapi.mlb.com/api/v1/game/",
+        game_id,
+        "/boxscore"
+      )
+
+      box <- fromJSON(
+        content(GET(box_url), "text", encoding = "UTF-8"),
+        simplifyVector = FALSE
+      )
+
+      for (side in c("home", "away")) {
+        team <- box$teams[[side]]
+        if (is.null(team$players)) next
+
+        for (player_name in names(team$players)) {
+          player <- team$players[[player_name]]
+          if (is.null(player$stats$pitching)) next
+
+          p <- player$stats$pitching
+          if (is.null(p$inningsPitched)) next
+
+          pitcher_name <- player$person$fullName %||% NA_character_
+          team_name <- team$team$name %||% NA_character_
+          opponent_name <- if (side == "home") {
+            box$teams$away$team$name %||% NA_character_
+          } else {
+            box$teams$home$team$name %||% NA_character_
+          }
+
+          if (is.na(pitcher_name) || is.na(team_name)) next
+
+          rows[[length(rows) + 1]] <- data.frame(
+            date = format(local_time, "%Y-%m-%d"),
+            game_id = game_id,
+            game_status = game_status,
+            pitcher = pitcher_name,
+            team = team_name,
+            opponent = opponent_name,
+            ip = as.character(p$inningsPitched %||% NA),
+            h = as.numeric(p$hits %||% NA),
+            er = as.numeric(p$earnedRuns %||% NA),
+            bb = as.numeric(p$baseOnBalls %||% NA),
+            k = as.numeric(p$strikeOuts %||% NA),
+            hr = as.numeric(p$homeRuns %||% NA),
+            pitches = as.numeric(p$pitchesThrown %||% NA),
+            strikes = as.numeric(p$strikes %||% NA),
+            stringsAsFactors = FALSE
+          )
+        }
+      }
+
+      Sys.sleep(0.2)
+    }
+  }
+}
+
+# -------------------
+# UPSERT LOGIC
+# -------------------
+if (length(rows) > 0) {
+  new_data <- bind_rows(rows)
+
+  # remove any existing rows for games we just re-fetched
+  refreshed_game_ids <- unique(new_data$game_id)
+  kept_existing <- existing %>%
+    filter(!(game_id %in% refreshed_game_ids))
+
+  # combine old kept rows + fresh rows
+  final_data <- bind_rows(kept_existing, new_data) %>%
+    distinct(game_id, pitcher, .keep_all = TRUE) %>%
+    arrange(desc(date), game_id, pitcher)
+  
+  final_data$date <- format(as.Date(final_data$date), "%Y-%m-%d")
+
+  # rewrite the specific tab
+  range_clear(ss = sheet_id, sheet = tab_name)
+  sheet_write(
+    data = final_data,
+    ss = sheet_id,
+    sheet = tab_name
+  )
+  
+  range_clear(ss = per_sheet_id, sheet = per_tab_name)
+  sheet_write(
+    data = final_data,
+    ss = per_sheet_id,
+    sheet = per_tab_name
+  )
+
+  message(sprintf(
+    "Replaced rows for %s game(s); sheet now has %s rows",
+    length(refreshed_game_ids),
+    nrow(final_data)
+  ))
+} else {
+  message("No new or updated data found")
+}
+```
+

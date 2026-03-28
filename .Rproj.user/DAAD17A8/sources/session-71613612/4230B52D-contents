@@ -1,0 +1,392 @@
+---
+title: "pitcher_stats"
+output: html_document
+---
+
+```{r}
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(purrr)
+library(tibble)
+library(readr)
+library(googlesheets4)
+library(lubridate)
+
+`%||%` <- function(a, b) if (!is.null(a)) a else b
+
+safe_num <- function(x) suppressWarnings(as.numeric(x))
+
+safe_div <- function(x, y) {
+  ifelse(is.na(y) | y == 0, NA_real_, x / y)
+}
+
+# -----------------------------
+# USER SETTINGS
+# -----------------------------
+start_date <- as.Date("2025-03-27")
+
+# leave blank to use today's date in ET
+end_date_input <- ""
+
+end_date <- if (end_date_input != "") {
+  as.Date(end_date_input)
+} else {
+  as.Date(Sys.time(), tz = "America/New_York")
+}
+
+write_to_gsheet <- TRUE
+sheet_id <- "18-OxxisF8lEhvJb_czz8mo5QS2riglTw6r5pZ1J7SsI"
+tab_name <- "Pitcher Stats"
+
+per_sheet_id <- "1nZBx2aVtqlXbk2ny1OGcVVAPcQHesh38j4e0tDNAKvk"
+per_tab_name <- "pitcher_stats"
+
+final_games_only <- FALSE
+min_bf <- 50
+
+# -----------------------------
+# GET SCHEDULE
+# -----------------------------
+get_games <- function(start_date, end_date) {
+  url <- modify_url(
+    "https://statsapi.mlb.com/api/v1/schedule",
+    query = list(
+      sportId = 1,
+      startDate = as.character(start_date),
+      endDate = as.character(end_date)
+    )
+  )
+
+  res <- GET(url)
+  stop_for_status(res)
+
+  txt <- content(res, "text", encoding = "UTF-8")
+  data <- fromJSON(txt, flatten = TRUE)
+
+  if (is.null(data$dates) || length(data$dates) == 0) {
+    return(tibble())
+  }
+
+  games <- bind_rows(data$dates$games)
+
+  if (nrow(games) == 0) {
+    return(tibble())
+  }
+
+  out <- tibble(
+    gamePk = safe_num(games$gamePk),
+    game_date = as.Date(games$officialDate),
+    season = lubridate::year(as.Date(games$officialDate)),
+    status = games$status$detailedState %||% games$status.detailedState %||% NA_character_
+  )
+
+  if (final_games_only) {
+    out <- out %>% filter(status %in% c("Final", "Completed Early", "Game Over"))
+  }
+
+  out
+}
+
+# -----------------------------
+# GET BOXSCORE PITCHING
+# -----------------------------
+get_boxscore_pitching <- function(gamePk) {
+  url <- paste0("https://statsapi.mlb.com/api/v1/game/", gamePk, "/boxscore")
+
+  res <- GET(url)
+  stop_for_status(res)
+
+  txt <- content(res, "text", encoding = "UTF-8")
+  data <- fromJSON(txt, flatten = TRUE)
+
+  extract_team_pitchers <- function(players_obj) {
+    if (is.null(players_obj) || length(players_obj) == 0) {
+      return(tibble())
+    }
+
+    purrr::map_dfr(players_obj, function(p) {
+      pitching <- p$stats$pitching
+
+      if (is.null(pitching) || length(pitching) == 0) {
+        return(NULL)
+      }
+
+      tibble(
+        player_id = safe_num(p$person$id),
+        pitcher = p$person$fullName %||% NA_character_,
+        pitching_hand = p$person$pitchHand$code %||% p$person$pitchHand.code %||% NA_character_,
+        outs = safe_num(pitching$outs),
+        strikeouts = safe_num(pitching$strikeOuts),
+        hits = safe_num(pitching$hits),
+        batters_faced = safe_num(pitching$battersFaced)
+      )
+    })
+  }
+
+  bind_rows(
+    extract_team_pitchers(data$teams$home$players),
+    extract_team_pitchers(data$teams$away$players)
+  ) %>%
+    mutate(gamePk = safe_num(gamePk))
+}
+
+# -----------------------------
+# FALLBACK PITCH HAND LOOKUP
+# -----------------------------
+get_pitcher_hands <- function(player_ids, chunk_size = 100) {
+  ids <- unique(player_ids[!is.na(player_ids)])
+
+  if (length(ids) == 0) {
+    return(tibble(
+      player_id = numeric(),
+      pitching_hand_lookup = character()
+    ))
+  }
+
+  chunks <- split(ids, ceiling(seq_along(ids) / chunk_size))
+
+  purrr::map_dfr(chunks, function(chunk) {
+    url <- modify_url(
+      "https://statsapi.mlb.com/api/v1/people",
+      query = list(personIds = paste(chunk, collapse = ","))
+    )
+
+    res <- GET(url)
+    stop_for_status(res)
+
+    txt <- content(res, "text", encoding = "UTF-8")
+    dat <- fromJSON(txt, flatten = TRUE)
+
+    if (is.null(dat$people) || nrow(dat$people) == 0) {
+      return(tibble())
+    }
+
+    tibble(
+      player_id = safe_num(dat$people$id),
+      pitching_hand_lookup = dplyr::coalesce(
+        dat$people$pitchHand.code,
+        NA_character_
+      )
+    )
+  })
+}
+
+# -----------------------------
+# PULL DATA
+# -----------------------------
+games <- get_games(start_date, end_date)
+
+if (nrow(games) == 0) {
+  stop("No MLB games found for this date range.")
+}
+
+pitching_data <- purrr::map_dfr(games$gamePk, function(g) {
+  tryCatch(
+    get_boxscore_pitching(g),
+    error = function(e) {
+      message("Skipping game ", g, ": ", e$message)
+      tibble()
+    }
+  )
+})
+
+if (nrow(pitching_data) == 0) {
+  stop("No pitching data found for this date range.")
+}
+
+hand_lookup <- get_pitcher_hands(pitching_data$player_id)
+
+pitching_games <- pitching_data %>%
+  left_join(games %>% select(gamePk, game_date, season), by = "gamePk") %>%
+  left_join(hand_lookup, by = "player_id") %>%
+  mutate(
+    pitching_hand = dplyr::coalesce(pitching_hand, pitching_hand_lookup),
+    pitching_hand = dplyr::case_when(
+      pitching_hand %in% c("L", "Left") ~ "L",
+      pitching_hand %in% c("R", "Right") ~ "R",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(pitcher), !is.na(pitching_hand)) %>%
+  mutate(
+    innings_pitched_game = outs / 3,
+    avg_batters_faced_game = batters_faced,
+    bf_per_inning_game = safe_div(batters_faced, innings_pitched_game),
+    k_rate_game = safe_div(strikeouts, batters_faced),
+    h_rate_game = safe_div(hits, batters_faced),
+    outs_per_game_game = outs,
+    avg_innings_pitched_game = innings_pitched_game
+  )
+
+# -----------------------------
+# OVERALL TOTALS
+# -----------------------------
+overall_totals <- pitching_games %>%
+  group_by(player_id, pitcher, pitching_hand) %>%
+  summarise(
+    outs = sum(outs, na.rm = TRUE),
+    strikeouts = sum(strikeouts, na.rm = TRUE),
+    hits = sum(hits, na.rm = TRUE),
+    batters_faced = sum(batters_faced, na.rm = TRUE),
+    appearances = n_distinct(gamePk),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    games_played = appearances,
+    innings_pitched = outs / 3,
+    avg_innings_pitched = safe_div(innings_pitched, appearances),
+    avg_batters_faced = safe_div(batters_faced, appearances),
+    bf_per_inning = safe_div(batters_faced, innings_pitched),
+    k_rate = safe_div(strikeouts, batters_faced),
+    h_rate = safe_div(hits, batters_faced),
+    outs_per_game = safe_div(outs, appearances)
+  )
+
+# -----------------------------
+# YEAR-SPECIFIC TOTALS / RATES
+# -----------------------------
+year_stats <- pitching_games %>%
+  filter(season %in% c(2025, 2026)) %>%
+  group_by(player_id, pitcher, pitching_hand, season) %>%
+  summarise(
+    games_played = n_distinct(gamePk),
+    batters_faced = sum(batters_faced, na.rm = TRUE),
+    strikeouts = sum(strikeouts, na.rm = TRUE),
+    hits = sum(hits, na.rm = TRUE),
+    outs = sum(outs, na.rm = TRUE),
+    innings_pitched = sum(outs, na.rm = TRUE) / 3,
+    avg_batters_faced = mean(avg_batters_faced_game, na.rm = TRUE),
+    bf_per_inning = mean(bf_per_inning_game, na.rm = TRUE),
+    k_rate = mean(k_rate_game, na.rm = TRUE),
+    h_rate = mean(h_rate_game, na.rm = TRUE),
+    outs_per_game = mean(outs_per_game_game, na.rm = TRUE),
+    avg_innings_pitched = mean(avg_innings_pitched_game, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(season = as.character(season)) %>%
+  pivot_wider(
+    names_from = season,
+    values_from = c(
+      games_played,
+      batters_faced,
+      strikeouts,
+      hits,
+      outs,
+      innings_pitched,
+      avg_batters_faced,
+      bf_per_inning,
+      k_rate,
+      h_rate,
+      outs_per_game,
+      avg_innings_pitched
+    ),
+    names_glue = "{.value}_{season}"
+  )
+
+# -----------------------------
+# BUILD FINAL OUTPUT
+# -----------------------------
+final_data <- overall_totals %>%
+  left_join(year_stats, by = c("player_id", "pitcher", "pitching_hand")) %>%
+  filter(batters_faced >= min_bf) %>%
+  mutate(
+    innings_pitched = round(innings_pitched, 2),
+    avg_innings_pitched = round(avg_innings_pitched, 2),
+    avg_batters_faced = round(avg_batters_faced, 2),
+    bf_per_inning = round(bf_per_inning, 2),
+    k_rate = round(k_rate, 3),
+    h_rate = round(h_rate, 3),
+    outs_per_game = round(outs_per_game, 2),
+
+    games_played_2025 = round(games_played_2025, 0),
+    batters_faced_2025 = round(batters_faced_2025, 0),
+    strikeouts_2025 = round(strikeouts_2025, 0),
+    hits_2025 = round(hits_2025, 0),
+    outs_2025 = round(outs_2025, 0),
+    innings_pitched_2025 = round(innings_pitched_2025, 2),
+    avg_batters_faced_2025 = round(avg_batters_faced_2025, 2),
+    bf_per_inning_2025 = round(bf_per_inning_2025, 2),
+    k_rate_2025 = round(k_rate_2025, 3),
+    h_rate_2025 = round(h_rate_2025, 3),
+    outs_per_game_2025 = round(outs_per_game_2025, 2),
+    avg_innings_pitched_2025 = round(avg_innings_pitched_2025, 2),
+
+    games_played_2026 = round(games_played_2026, 0),
+    batters_faced_2026 = round(batters_faced_2026, 0),
+    strikeouts_2026 = round(strikeouts_2026, 0),
+    hits_2026 = round(hits_2026, 0),
+    outs_2026 = round(outs_2026, 0),
+    innings_pitched_2026 = round(innings_pitched_2026, 2),
+    avg_batters_faced_2026 = round(avg_batters_faced_2026, 2),
+    bf_per_inning_2026 = round(bf_per_inning_2026, 2),
+    k_rate_2026 = round(k_rate_2026, 3),
+    h_rate_2026 = round(h_rate_2026, 3),
+    outs_per_game_2026 = round(outs_per_game_2026, 2),
+    avg_innings_pitched_2026 = round(avg_innings_pitched_2026, 2)
+  ) %>%
+  select(
+    pitcher,
+    pitching_hand,
+    games_played,
+    batters_faced,
+    avg_batters_faced,
+    bf_per_inning,
+    strikeouts,
+    hits,
+    outs,
+    k_rate,
+    h_rate,
+    outs_per_game,
+    avg_innings_pitched,
+    innings_pitched,
+
+    games_played_2025,
+    batters_faced_2025,
+    strikeouts_2025,
+    hits_2025,
+    outs_2025,
+    k_rate_2025,
+    h_rate_2025,
+    outs_per_game_2025,
+    avg_batters_faced_2025,
+    bf_per_inning_2025,
+    avg_innings_pitched_2025,
+    innings_pitched_2025,
+
+    games_played_2026,
+    batters_faced_2026,
+    strikeouts_2026,
+    hits_2026,
+    outs_2026,
+    k_rate_2026,
+    h_rate_2026,
+    outs_per_game_2026,
+    avg_batters_faced_2026,
+    bf_per_inning_2026,
+    avg_innings_pitched_2026,
+    innings_pitched_2026
+  ) %>%
+  arrange(desc(k_rate), pitcher)
+
+# -----------------------------
+# WRITE TO GOOGLE SHEETS
+# -----------------------------
+if (write_to_gsheet) {
+  range_clear(ss = sheet_id, sheet = tab_name)
+  sheet_write(
+    data = final_data,
+    ss = sheet_id,
+    sheet = tab_name
+  )
+
+  range_clear(ss = per_sheet_id, sheet = per_tab_name)
+  sheet_write(
+    data = final_data,
+    ss = per_sheet_id,
+    sheet = per_tab_name
+  )
+}
+
+```
+
